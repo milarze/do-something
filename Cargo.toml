@@ -28,7 +28,7 @@ chrono = { version = "0.4", features = ["serde"] }
 url = { version = "2.5", features = ["serde"] }
 blake3 = "1"
 dirs = "7"
-scraper = "0.22"
+scraper = "0.29"
 
 # Storage backends are file-based (JSONL/JSON); no native database dependency.
 
