@@ -80,53 +80,14 @@ impl Tool for UpdateConfigTool {
         })
     }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let domain: String = args["domain"].as_str().ok_or(...)?.into();
-        let merge: bool = args["merge"].as_bool().unwrap_or(true);
-
-        // Get existing config or default
-        let existing = self.knowledge.get_site_config(&domain)?;
-
-        // Parse and validate new config
-        let updates: SiteConfig = serde_json::from_value(args["config"].clone())?;
-        updates.validate()?;
-
-        // Merge or replace
-        let new_config = if merge {
-            existing.merge(&updates)
-        } else {
-            updates
-        };
-
-        // Backup existing
-        self.backup_config(&domain)?;
-
-        // Save
-        self.knowledge.update_site_config(&new_config)?;
-
-        // Record the update
-        self.record_config_change(&domain, &existing, &new_config)?;
-
-        Ok(ToolOutput::success(json!({
-            "domain": domain,
-            "version": new_config.version,
-            "updated_fields": self.diff_fields(&existing, &new_config)
-        })))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Load existing → validate updates → merge or replace → backup → save → record signal.
 }
 
 impl UpdateConfigTool {
-    fn backup_config(&self, domain: &str) -> Result<()> {
-        // Copy current config to .bak file
-    }
-
-    fn record_config_change(&self, domain: &str, old: &SiteConfig, new: &SiteConfig) -> Result<()> {
-        // Record RecipeSignalType::ConfigUpdated
-    }
-
-    fn diff_fields(&self, old: &SiteConfig, new: &SiteConfig) -> Vec<String> {
-        // Return list of changed field names
-    }
+    fn backup_config(&self, domain: &str) -> Result<()>;
+    fn record_config_change(&self, domain: &str, old: &SiteConfig, new: &SiteConfig) -> Result<()>;
+    fn diff_fields(&self, old: &SiteConfig, new: &SiteConfig) -> Vec<String>;
 }
 ```
 
@@ -169,17 +130,8 @@ impl Tool for RecordSignalTool {
         })
     }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let signal = RecipeSignal::from_json(args)?;
-
-        // Append to daily log
-        self.signal_log.append(&signal)?;
-
-        Ok(ToolOutput::success(json!({
-            "signal_id": signal.id,
-            "recorded_at": signal.timestamp
-        })))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Parse signal → append to daily log → return id and timestamp.
 }
 ```
 
@@ -225,24 +177,8 @@ impl Tool for GetKnowledgeTool {
         })
     }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let domain: Option<String> = args["domain"].as_str().map(Into::into);
-        let include_patterns = args["include_patterns"].as_bool().unwrap_or(true);
-
-        let context = self.knowledge.load_for_context(domain.as_deref())?;
-
-        let mut result = json!({
-            "site_configs": context.site_configs,
-            "user_model": context.user_model,
-        });
-
-        if include_patterns {
-            let patterns = self.knowledge.get_patterns()?;
-            result["patterns"] = serde_json::to_value(patterns)?;
-        }
-
-        Ok(ToolOutput::success(result))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Load knowledge context (optionally domain-filtered) → include patterns if requested.
 }
 ```
 
@@ -279,19 +215,8 @@ impl Tool for CompressSignalsTool {
         })
     }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let domain: Option<String> = args["domain"].as_str().map(Into::into);
-        let days: u32 = args["days"].as_u64().unwrap_or(7) as u32;
-
-        let stats = self.runner.run(domain.as_deref(), days)?;
-
-        Ok(ToolOutput::success(json!({
-            "signals_processed": stats.signals_processed,
-            "signals_pruned": stats.signals_pruned,
-            "patterns_extracted": stats.patterns_extracted,
-            "configs_updated": stats.configs_updated
-        })))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Delegate to CompressionRunner::run → return compression stats.
 }
 ```
 

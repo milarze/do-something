@@ -48,140 +48,38 @@ pub struct AgentRunner {
 }
 
 impl AgentRunner {
-    pub fn new(
-        llm: LlmClient,
-        tools: ToolRegistry,
-        config: Config,
-    ) -> Self {
-        Self {
-            llm: Arc::new(llm),
-            tools: Arc::new(tools),
-            context: ContextManager::new(config.context_budget),
-            config: Arc::new(config),
-        }
-    }
+    pub fn new(llm: LlmClient, tools: ToolRegistry, config: Config) -> Self;
 
-    /// Handle a prompt turn
+    /// Handle a prompt turn: extract user text → push to context → run
+    /// `tool_loop` → save session state.
     pub async fn handle_prompt(
         &mut self,
         prompt: &[ContentBlock],
         cx: &ConnectionTo<Client>,
         session_id: &SessionId,
         cancel: CancellationToken,
-    ) -> PromptResponse {
-        // 1. Extract user text
-        let user_text = extract_text(prompt);
+    ) -> PromptResponse;
 
-        // 2. Add to context
-        self.context.push(HistoryEntry::user(user_text.clone()));
-
-        // 3. Run tool-calling loop
-        let stop = self.tool_loop(cx, session_id, cancel).await;
-
-        // 4. Save session state
-        self.save_session(session_id);
-
-        PromptResponse::new(stop)
-    }
-
+    /// Tool-calling loop. Each iteration: byte-pre-filter history → call LLM →
+    /// process stream (recording server `usage`). On `Overflow`, `compact` and
+    /// retry; stop with `ContextExhausted` when `compact` makes no progress.
+    /// Caps iterations at `MAX_TURN_REQUESTS`; checks domain task completion.
     async fn tool_loop(
         &mut self,
         cx: &ConnectionTo<Client>,
         session_id: &SessionId,
         cancel: CancellationToken,
-    ) -> StopReason {
-        let mut iterations = 0u32;
+    ) -> StopReason;
 
-        loop {
-            if cancel.is_cancelled() {
-                return StopReason::Cancelled;
-            }
-            if iterations >= MAX_TURN_REQUESTS {
-                return StopReason::MaxTurnRequests;
-            }
-            iterations += 1;
-
-            // Coarse byte pre-filter (correctness is reactive — see Overflow
-            // below). Cold turn uses config.byte_budget; warm turns derive the
-            // ceiling from the last server usage.prompt_tokens.
-            let messages = self.context.get_trimmed(self.config.byte_budget);
-
-            // Call LLM
-            let stream = self.llm.chat_stream(
-                &self.config.profile,
-                &messages,
-                &self.tools.tool_definitions(),
-                cancel.clone(),
-            ).await;
-
-            // Process stream...
-            let response = self.process_stream(stream, cx, session_id).await;
-
-            // Handle response. `process_stream` records server `usage`
-            // (prompt_tokens) on the terminal chunk via context.record_usage.
-            match response {
-                StreamResult::Text(text) => return StopReason::EndTurn,
-                StreamResult::ToolCalls(calls) => {
-                    for call in calls {
-                        self.execute_tool(&call, cx, session_id, cancel.clone()).await;
-                    }
-                }
-                // Server rejected the prompt as too long: compact and retry.
-                // The server's tokenizer is authoritative — this is the
-                // correctness path, not the byte pre-filter.
-                StreamResult::Overflow => {
-                    if !self.context.compact(self.config.keep_last_tool_results) {
-                        send_text(cx, session_id, "[context exhausted]");
-                        return StopReason::ContextExhausted;
-                    }
-                    // loop: retry with compacted history
-                }
-                StreamResult::Error(e) => {
-                    send_text(cx, session_id, &format!("[error: {}]", e));
-                    return StopReason::EndTurn;
-                }
-            }
-
-            // Check task completion (domain hook)
-            if self.is_task_complete() {
-                if let Some(msg) = self.task_progress_message() {
-                    send_text(cx, session_id, &msg);
-                }
-                return StopReason::EndTurn;
-            }
-        }
-    }
-
+    /// Resolve tool by name → check permissions (if agent-managed) → execute →
+    /// push result to context and stream it back to the client.
     async fn execute_tool(
         &mut self,
         call: &ToolCall,
         cx: &ConnectionTo<Client>,
         session_id: &SessionId,
         cancel: CancellationToken,
-    ) {
-        let name = &call.function.name;
-        let args = &call.function.arguments;
-
-        let Some(tool) = self.tools.get(name) else {
-            send_tool_error(cx, session_id, &call.id, &format!("Unknown tool: {}", name));
-            return;
-        };
-
-        // Check permissions (if agent-managed)
-        if self.config.profile.permission_mode == PermissionMode::Agent {
-            if !self.request_permission(tool.as_ref(), call, cx, session_id, cancel.clone()).await {
-                return;
-            }
-        }
-
-        send_tool_in_progress(cx, session_id, &call.id, name);
-
-        let result = tool.execute(serde_json::from_str(args).unwrap_or(json!({}))).await;
-
-        // Send result to LLM
-        self.context.push(HistoryEntry::tool_result(&call.id, &result));
-        send_tool_result(cx, session_id, &call.id, &result);
-    }
+    );
 }
 ```
 
@@ -318,48 +216,9 @@ pub struct RecipePromptBuilder {
 impl RecipePromptBuilder {
     pub fn new(base_prompt: String, knowledge: Arc<RecipeKnowledgeStore>) -> Self;
 
-    /// Build labeled sections for the framework's KnowledgeContext
-    pub async fn build_context(
-        &self,
-        domain: Option<&str>,
-    ) -> Result<KnowledgeContext> {
-        let mut sections = Vec::new();
-
-        // Site configurations
-        let configs = self.knowledge.load_site_configs(domain)?;
-        if !configs.is_empty() {
-            sections.push(KnowledgeSection {
-                label: "Site Configurations".into(),
-                json: serde_json::to_string(&configs)?,
-                estimated_bytes: estimate_bytes(&configs),
-            });
-        }
-
-        // Known patterns
-        let patterns = self.knowledge.get_patterns()?;
-        if !patterns.success_patterns.is_empty() || !patterns.anti_patterns.is_empty() {
-            sections.push(KnowledgeSection {
-                label: "Known Patterns".into(),
-                json: serde_json::to_string(&patterns)?,
-                estimated_bytes: estimate_bytes(&patterns),
-            });
-        }
-
-        // User preferences
-        if let Some(user_model) = self.knowledge.load_user_model()? {
-            sections.push(KnowledgeSection {
-                label: "User Preferences".into(),
-                json: serde_json::to_string(&user_model)?,
-                estimated_bytes: estimate_bytes(&user_model),
-            });
-        }
-
-        Ok(KnowledgeContext {
-            sections,
-            byte_budget: self.config.knowledge_byte_budget,
-            estimated_bytes: 0, // computed by assembler
-        })
-    }
+    /// Build labeled sections for the framework's KnowledgeContext:
+    /// "Site Configurations", "Known Patterns", "User Preferences".
+    pub async fn build_context(&self, domain: Option<&str>) -> Result<KnowledgeContext>;
 }
 ```
 
@@ -416,37 +275,10 @@ impl RecipeTaskTracker {
 Wires framework and recipe domain together.
 
 ```rust
-pub fn create_runner(config: Config) -> AgentRunner {
-    // Initialize framework storage
-    let config_dir = ConfigDir::resolve().expect("Config directory");
-    config_dir.init().expect("Initialize directories");
-
-    // Initialize domain storage
-    let recipe_db = Arc::new(RecipeDb::open(config_dir.recipes_dir()).expect("Recipe DB"));
-    let signal_log = Arc::new(RecipeSignalLog::open(config_dir.signals_dir()).expect("Signal log"));
-    let knowledge = Arc::new(
-        RecipeKnowledgeStore::open(config_dir.knowledge_dir()).expect("Knowledge store")
-    );
-
-    // Initialize learning domain and runner
-    let learning_domain = Arc::new(RecipeLearningDomain::new(knowledge.clone()));
-    let runner = Arc::new(CompressionRunner::new(
-        learning_domain,
-        signal_log.clone(),
-        CompressionConfig::default(),
-        CheckpointStore::open(config_dir.state_dir().join("compression_checkpoint.json")),
-    ));
-
-    // Build tool registry
-    let mut tools = ToolRegistry::new();
-    register_task_tools(&mut tools, knowledge.clone(), recipe_db.clone());
-    register_learning_tools(&mut tools, knowledge.clone(), signal_log.clone(), runner.clone());
-
-    // Initialize LLM client
-    let llm = LlmClient::new().expect("LLM client");
-
-    AgentRunner::new(llm, tools, config)
-}
+/// Wire framework + recipe domain: resolve/init config dir → open domain stores →
+/// build RecipeLearningDomain + CompressionRunner → register task & learning tools →
+/// construct AgentRunner.
+pub fn create_runner(config: Config) -> AgentRunner;
 ```
 
 ## Configuration

@@ -114,28 +114,8 @@ impl Tool for FetchHtmlTool {
 
     fn parameters_schema(&self) -> serde_json::Value { ... }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let url: String = args["url"].as_str().ok_or(...)?;
-
-        // Validate URL
-        let parsed = url::Url::parse(&url)?;
-
-        // Check rate limit for domain
-        let domain = parsed.host_str().unwrap_or_default();
-        self.rate_limiter.wait_for(domain).await?;
-
-        // Fetch with proper headers
-        let resp = self.http
-            .get(&url)
-            .header("User-Agent", &self.user_agent)
-            .header("Accept", "text/html,application/xhtml+xml")
-            .send()
-            .await?;
-
-        // Return HTML content
-        let html = resp.text().await?;
-        Ok(ToolOutput::success(html))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Validate URL → wait on per-domain rate limiter → GET with headers → return HTML.
 }
 ```
 
@@ -163,61 +143,19 @@ impl Tool for ParseRecipeTool {
 
     fn parameters_schema(&self) -> serde_json::Value { ... }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let html: String = args["html"].as_str().ok_or(...)?;
-        let url: String = args["url"].as_str().ok_or(...)?;
-
-        let domain = extract_domain(&url)?;
-        let config = self.knowledge.get_site_config(&domain)?;
-
-        // Try parsing strategies in order
-        let recipe = self.try_parse(&html, &url, &config).await?;
-
-        Ok(ToolOutput::success(recipe))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Resolve domain → load SiteConfig → try_parse → return Recipe.
 }
 
 impl ParseRecipeTool {
-    /// Try parsing strategies in order of preference
-    async fn try_parse(
-        &self,
-        html: &str,
-        url: &str,
-        config: &SiteConfig,
-    ) -> Result<Recipe> {
-        // 1. Schema.org JSON-LD (most reliable)
-        if let Some(recipe) = self.parse_schema_org(html)? {
-            return Ok(recipe);
-        }
+    /// Try parsing strategies in preference order:
+    /// Schema.org JSON-LD → Microdata → CSS selectors → heuristics.
+    async fn try_parse(&self, html: &str, url: &str, config: &SiteConfig) -> Result<Recipe>;
 
-        // 2. Microdata
-        if let Some(recipe) = self.parse_microdata(html)? {
-            return Ok(recipe);
-        }
-
-        // 3. CSS selectors (fallback)
-        if let Some(recipe) = self.parse_selectors(html, &config.selectors)? {
-            return Ok(recipe);
-        }
-
-        // 4. Heuristics (last resort)
-        self.parse_heuristics(html)
-    }
-
-    fn parse_schema_org(&self, html: &str) -> Result<Option<Recipe>> {
-        // Look for <script type="application/ld+json">
-        // Parse as Recipe schema
-        // Extract fields
-    }
-
-    fn parse_selectors(
-        &self,
-        html: &str,
-        selectors: &Selectors,
-    ) -> Result<Option<Recipe>> {
-        // Use CSS selectors from config
-        // Extract each field
-    }
+    fn parse_schema_org(&self, html: &str) -> Result<Option<Recipe>>;
+    fn parse_microdata(&self, html: &str) -> Result<Option<Recipe>>;
+    fn parse_selectors(&self, html: &str, selectors: &Selectors) -> Result<Option<Recipe>>;
+    fn parse_heuristics(&self, html: &str) -> Result<Recipe>;
 }
 ```
 
@@ -245,32 +183,8 @@ impl Tool for SaveRecipeTool {
 
     fn parameters_schema(&self) -> serde_json::Value { ... }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let recipe: Recipe = serde_json::from_value(args)?;
-
-        // Validate required fields
-        if recipe.name.is_empty() {
-            return Ok(ToolOutput::error("Recipe must have a name"));
-        }
-
-        // Check for duplicates
-        if self.db.exists_by_url(&recipe.source_url.to_string())? {
-            return Ok(ToolOutput::error("Recipe already exists"));
-        }
-
-        // Compute hash for deduplication
-        let hash = recipe.compute_hash();
-        let mut recipe = recipe;
-        recipe.content_hash = Some(hash);
-
-        // Save and return ID
-        let id = self.db.insert(&recipe)?;
-
-        Ok(ToolOutput::success(json!({
-            "recipe_id": id.to_string(),
-            "name": recipe.name
-        })))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Validate required fields → reject duplicates by URL → hash → insert → return ID.
 }
 ```
 
@@ -292,16 +206,8 @@ impl Tool for SearchTool {
 
     fn parameters_schema(&self) -> serde_json::Value { ... }
 
-    async fn execute(&self, args: Value) -> ToolResult {
-        let query: String = args["query"].as_str().ok_or(...)?;
-
-        let urls = self.search_recipes(&query).await?;
-
-        Ok(ToolOutput::success(json!({
-            "urls": urls,
-            "count": urls.len()
-        })))
-    }
+    async fn execute(&self, args: Value) -> ToolResult;
+    // Search for recipe URLs matching the query → return URL list.
 }
 ```
 

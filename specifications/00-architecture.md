@@ -147,34 +147,21 @@ impl LearningDomain for RecipeLearningDomain {
     type Pattern = RecipePattern;        // success or anti, tagged
     type Stats = RecipeAggregatedStats;
 
-    fn aggregate(&self, signals: &[RecipeSignal]) -> RecipeAggregatedStats {
-        // Group by domain and ParseMethod; count successes/failures;
-        // track common errors.
-    }
+    /// Group by domain and ParseMethod; count successes/failures; track common errors.
+    fn aggregate(&self, signals: &[RecipeSignal]) -> RecipeAggregatedStats;
 
-    fn extract_patterns(&self, stats: &RecipeAggregatedStats) -> Vec<RecipePattern> {
-        // Best method per domain (success_rate >= threshold) -> SuccessPattern.
-        // High-failure errors -> AntiPattern with infer_action(error).
-        // Confidence via the framework's Wilson-score utility.
-    }
+    /// Best method per domain (success_rate >= threshold) -> SuccessPattern.
+    /// High-failure errors -> AntiPattern via `infer_action`. Confidence via Wilson score.
+    fn extract_patterns(&self, stats: &RecipeAggregatedStats) -> Vec<RecipePattern>;
 
-    fn update_knowledge(&self, patterns: &[RecipePattern]) -> u64 {
-        // Update SiteConfig.preferred_method where confidence is high;
-        // merge new patterns into RecipePatterns without duplicates.
-    }
+    /// Update SiteConfig.preferred_method where confidence is high; merge new
+    /// patterns into RecipePatterns without duplicates. Returns configs updated.
+    fn update_knowledge(&self, patterns: &[RecipePattern]) -> u64;
 }
 
 impl RecipeLearningDomain {
     /// Maps parse errors to actions. Recipe logic; does not live in the framework.
-    fn infer_action(&self, error: &str) -> AntiPatternAction {
-        match error {
-            e if e.contains("timeout")        => AntiPatternAction::SlowDown,
-            e if e.contains("no_ingredients") => AntiPatternAction::TryAlternativeMethod,
-            e if e.contains("/video")         => AntiPatternAction::SkipUrl,
-            e if e.contains("javascript")     => AntiPatternAction::UseHeadlessBrowser,
-            _                                  => AntiPatternAction::LogWarning,
-        }
-    }
+    fn infer_action(&self, error: &str) -> AntiPatternAction;
 }
 ```
 
@@ -249,23 +236,13 @@ pub struct CompressionRunner<D: LearningDomain> {
 }
 
 impl<D: LearningDomain> CompressionRunner<D> {
-    pub fn run(&self, days: u32) -> Result<CompressionStats> {
-        let signals  = self.signal_log.read_range(from, to)?;          // generic
-        let stats    = self.domain.aggregate(&signals);                 // domain
-        let patterns = self.domain.extract_patterns(&stats);            // domain
-        let updated  = self.domain.update_knowledge(&patterns);         // domain
-        let pruned   = self.signal_log.prune(self.config.retention)?;   // generic
-        self.checkpoint.save_now()?;                                    // generic
-        CompressionStats {
-            signals_processed: stats.total_count(),
-            patterns_extracted: patterns.len(),
-            configs_updated: updated,
-            signals_pruned: pruned,
-            ..
-        }
-    }
+    /// Runs the four-stage loop: read signals → aggregate → extract patterns →
+    /// update knowledge → prune → checkpoint. Owns loop, scheduling, pruning,
+    /// checkpointing, and stats.
+    pub fn run(&self, days: u32) -> Result<CompressionStats>;
 
-    pub fn should_run(&self) -> Result<bool> { /* time + total-count triggers — generic */ }
+    /// True when a time or signal-count trigger fires (generic thresholds).
+    pub fn should_run(&self) -> Result<bool>;
 }
 
 pub struct CompressionConfig { min_sample_size, confidence_threshold, lookback_days, retention_days, min_success_rate }

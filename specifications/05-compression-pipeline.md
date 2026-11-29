@@ -145,31 +145,10 @@ impl<D: LearningDomain> CompressionRunner<D> {
         checkpoint: CheckpointStore,
     ) -> Self;
 
-    /// Run full compression pipeline
-    pub fn run(&self, domain: Option<&str>, days: u32) -> Result<CompressionStats> {
-        let start = std::time::Instant::now();
-
-        // Stage 1: Aggregate (domain)
-        let stats = self.domain.aggregate_from_log(domain, days, &self.signal_log)?;
-
-        // Stage 2: Extract patterns (domain)
-        let patterns = self.domain.extract_patterns(&stats)?;
-
-        // Stage 3: Update knowledge (domain)
-        let configs_updated = self.domain.update_knowledge(&patterns)?;
-
-        // Stage 4: Prune old signals (framework)
-        let pruned = self.signal_log.prune(self.config.retention_days)?;
-
-        Ok(CompressionStats {
-            signals_processed: stats.total_count(),
-            patterns_extracted: patterns.len(),
-            configs_updated,
-            signals_pruned: pruned,
-            time_ms: start.elapsed().as_millis() as u64,
-            completed_at: Utc::now(),
-        })
-    }
+    /// Run full compression pipeline:
+    /// aggregate (domain) → extract patterns (domain) → update knowledge (domain) →
+    /// prune (framework) → checkpoint. Returns timing and counts.
+    pub fn run(&self, domain: Option<&str>, days: u32) -> Result<CompressionStats>;
 }
 ```
 
@@ -179,21 +158,9 @@ Trigger conditions.
 
 ```rust
 impl<D: LearningDomain> CompressionRunner<D> {
-    pub fn should_run(&self, domain: &str) -> Result<bool> {
-        // Check time since last run
-        let checkpoint = self.checkpoint.load()?;
-        if Utc::now() - checkpoint.last_run > chrono::Duration::days(7) {
-            return Ok(true);
-        }
-
-        // Check signal count
-        let count = self.signal_log.count_for_key(domain, 7)?;
-        if count >= 100 {
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
+    /// True when a time trigger (> 7 days since last run) or a signal-count
+    /// trigger (>= 100 signals for the domain) fires.
+    pub fn should_run(&self, domain: &str) -> Result<bool>;
 }
 ```
 
@@ -235,21 +202,16 @@ impl LearningDomain for RecipeLearningDomain {
     type Pattern = RecipePattern;
     type Stats = RecipeAggregatedStats;
 
-    fn aggregate(&self, signals: &[RecipeSignal]) -> RecipeAggregatedStats {
-        // Group by domain and ParseMethod; count successes/failures;
-        // track common errors.
-    }
+    /// Group by domain and ParseMethod; count successes/failures; track common errors.
+    fn aggregate(&self, signals: &[RecipeSignal]) -> RecipeAggregatedStats;
 
-    fn extract_patterns(&self, stats: &RecipeAggregatedStats) -> Vec<RecipePattern> {
-        // Best method per domain (success_rate >= threshold) -> SuccessPattern.
-        // High-failure errors -> AntiPattern with infer_action(error).
-        // Confidence via the framework's wilson_score / sample_confidence.
-    }
+    /// Best method per domain (success_rate >= threshold) -> SuccessPattern.
+    /// High-failure errors -> AntiPattern via `infer_action`. Confidence via Wilson score.
+    fn extract_patterns(&self, stats: &RecipeAggregatedStats) -> Vec<RecipePattern>;
 
-    fn update_knowledge(&self, patterns: &[RecipePattern]) -> u64 {
-        // Update SiteConfig.preferred_method where confidence is high;
-        // merge new patterns into RecipePatterns without duplicates.
-    }
+    /// Update SiteConfig.preferred_method where confidence is high; merge new
+    /// patterns into RecipePatterns without duplicates. Returns configs updated.
+    fn update_knowledge(&self, patterns: &[RecipePattern]) -> u64;
 }
 ```
 
@@ -285,25 +247,9 @@ pub struct ErrorFrequency {
 }
 
 impl RecipeLearningDomain {
-    pub fn aggregate(&self, signals: &[RecipeSignal]) -> RecipeAggregatedStats {
-        let mut by_domain: HashMap<String, RecipeAggregatedStats> = HashMap::new();
-
-        for signal in signals {
-            let entry = by_domain.entry(signal.domain.clone()).or_default();
-
-            match &signal.signal_type {
-                RecipeSignalType::ParseSuccess { method, time_ms } => {
-                    entry.record_success(*method, *time_ms);
-                }
-                RecipeSignalType::ParseFailure { method, error, .. } => {
-                    entry.record_failure(*method, error);
-                }
-                // ... other signal types
-            }
-        }
-
-        by_domain.into_values().next().unwrap_or_default()
-    }
+    /// Group signals by domain; fold each ParseSuccess/ParseFailure into the
+    /// domain's MethodStats. Other signal types contribute as relevant.
+    pub fn aggregate(&self, signals: &[RecipeSignal]) -> RecipeAggregatedStats;
 }
 ```
 
@@ -318,68 +264,16 @@ pub struct ExtractedPatterns {
 }
 
 impl RecipeLearningDomain {
-    pub fn extract_patterns(
-        &self,
-        stats: &RecipeAggregatedStats,
-    ) -> Result<ExtractedPatterns> {
-        let mut success_patterns = Vec::new();
-        let mut anti_patterns = Vec::new();
+    /// Skip below min_sample_size. Otherwise: find best method per domain
+    /// (success_rate >= min_success_rate) → SuccessPattern; turn high-failure
+    /// errors into AntiPatterns via `infer_action`. Confidence via Wilson score.
+    pub fn extract_patterns(&self, stats: &RecipeAggregatedStats) -> Result<ExtractedPatterns>;
 
-        // Skip if not enough data
-        if stats.total_count() < self.config.min_sample_size {
-            return Ok(ExtractedPatterns::default());
-        }
-
-        // Find best parsing method
-        if let Some((method, success_rate)) = stats.best_method() {
-            if success_rate >= self.config.min_success_rate {
-                success_patterns.push(SuccessPattern {
-                    description: format!(
-                        "{} parsing works well for {}",
-                        method, stats.domain
-                    ),
-                    sites: vec![stats.domain.clone()],
-                    success_rate,
-                    sample_size: stats.total_count(),
-                    confidence: self.compute_confidence(stats),
-                });
-            }
-        }
-
-        // Find anti-patterns (high failure rates)
-        for (error, count) in &stats.common_errors {
-            if *count > 5 && stats.failure_rate() > 0.5 {
-                anti_patterns.push(AntiPattern {
-                    description: error.clone(),
-                    sites: vec![stats.domain.clone()],
-                    failure_rate: stats.failure_rate(),
-                    action: self.infer_action(error),
-                    sample_size: *count,
-                    confidence: self.compute_confidence(stats),
-                });
-            }
-        }
-
-        Ok(ExtractedPatterns { success_patterns, anti_patterns })
-    }
-
-    fn compute_confidence(&self, stats: &RecipeAggregatedStats) -> f64 {
-        let n = stats.total_count() as f64;
-        let p = stats.success_rate();
-        let sample_conf = sample_confidence(n as u64);
-        sample_conf * self.config.confidence_threshold
-    }
+    /// Combine sample confidence with the configured confidence threshold.
+    fn compute_confidence(&self, stats: &RecipeAggregatedStats) -> f64;
 
     /// Maps parse errors to actions. Recipe logic; lives in the domain.
-    fn infer_action(&self, error: &str) -> AntiPatternAction {
-        match error {
-            e if e.contains("timeout") => AntiPatternAction::SlowDown,
-            e if e.contains("no_ingredients") => AntiPatternAction::TryAlternativeMethod,
-            e if e.contains("/video") => AntiPatternAction::SkipUrl,
-            e if e.contains("javascript") => AntiPatternAction::UseHeadlessBrowser,
-            _ => AntiPatternAction::LogWarning,
-        }
-    }
+    fn infer_action(&self, error: &str) -> AntiPatternAction;
 }
 ```
 
@@ -389,49 +283,10 @@ Knowledge store updates.
 
 ```rust
 impl RecipeLearningDomain {
-    pub fn update_knowledge(&self, patterns: &ExtractedPatterns) -> Result<u64> {
-        let mut configs_updated = 0u64;
-
-        // Update success patterns
-        for pattern in &patterns.success_patterns {
-            for site in &pattern.sites {
-                let mut config = self.knowledge.get_site_config(site)?;
-
-                if pattern.confidence >= self.config.confidence_threshold {
-                    if let Some(method) = self.extract_method(&pattern.description) {
-                        config.preferred_method = method;
-                        config.stats.success_count = pattern.sample_size;
-                        self.knowledge.update_site_config(&config)?;
-                        configs_updated += 1;
-                    }
-                }
-            }
-        }
-
-        // Merge new patterns without duplicates
-        let mut existing = self.knowledge.get_patterns()?;
-
-        for pattern in &patterns.success_patterns {
-            if !existing.success_patterns.iter().any(|p|
-                p.description == pattern.description
-            ) {
-                existing.success_patterns.push(pattern.clone());
-            }
-        }
-
-        for pattern in &patterns.anti_patterns {
-            if !existing.anti_patterns.iter().any(|p|
-                p.description == pattern.description
-            ) {
-                existing.anti_patterns.push(pattern.clone());
-            }
-        }
-
-        existing.version += 1;
-        self.knowledge.update_patterns(&existing)?;
-
-        Ok(configs_updated)
-    }
+    /// Apply high-confidence success patterns to SiteConfig.preferred_method;
+    /// merge new success/anti patterns into RecipePatterns without duplicates;
+    /// bump patterns version. Returns the number of configs updated.
+    pub fn update_knowledge(&self, patterns: &ExtractedPatterns) -> Result<u64>;
 }
 ```
 
