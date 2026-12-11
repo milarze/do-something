@@ -6,5 +6,13 @@
 //! generic over domains and contains no recipe symbols.
 
 pub mod context;
+pub mod prompt;
+pub mod runner;
+pub mod session;
 
 pub use context::{ContextManager, HistoryEntry};
+pub use prompt::{KnowledgeContext, KnowledgeSection, PromptAssembler, SectionAssembler};
+pub use runner::{
+    AgentConfig, AgentRunner, Llm, LlmError, LlmTurn, OutputSink, StopReason, TaskTracker,
+};
+pub use session::SessionState;
