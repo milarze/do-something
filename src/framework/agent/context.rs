@@ -39,13 +39,9 @@ use crate::llm::{ChatMessage, ToolCall};
 #[derive(Debug, Clone)]
 pub enum HistoryEntry {
     /// A system instruction.
-    System {
-        text: String,
-    },
+    System { text: String },
     /// A user message.
-    User {
-        text: String,
-    },
+    User { text: String },
     /// An assistant turn, optionally with tool calls it requested.
     Assistant {
         text: Option<String>,
@@ -81,7 +77,11 @@ impl HistoryEntry {
     }
 
     /// Create a tool-result entry. `success` records whether the tool succeeded.
-    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>, success: bool) -> Self {
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+        success: bool,
+    ) -> Self {
         Self::ToolResult {
             tool_call_id: tool_call_id.into(),
             content: content.into(),
@@ -95,12 +95,14 @@ impl HistoryEntry {
         match self {
             Self::System { text, .. } => ChatMessage::system(text.clone()),
             Self::User { text, .. } => ChatMessage::user(text.clone()),
-            Self::Assistant { text, tool_calls, .. } => {
-                ChatMessage::assistant(text.clone(), tool_calls.clone())
-            }
-            Self::ToolResult { tool_call_id, content, .. } => {
-                ChatMessage::tool_result(tool_call_id.clone(), content.clone())
-            }
+            Self::Assistant {
+                text, tool_calls, ..
+            } => ChatMessage::assistant(text.clone(), tool_calls.clone()),
+            Self::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => ChatMessage::tool_result(tool_call_id.clone(), content.clone()),
         }
     }
 
@@ -111,14 +113,22 @@ impl HistoryEntry {
             Self::User { text } => text.len() as u64,
             Self::Assistant { text, tool_calls } => {
                 let text_len = text.as_deref().map_or(0, |t| t.len());
-                let calls_len: usize = tool_calls.iter().map(|c| {
-                    c.id.len() + c.kind.len() + c.function.name.len() + c.function.arguments.len()
-                }).sum();
+                let calls_len: usize = tool_calls
+                    .iter()
+                    .map(|c| {
+                        c.id.len()
+                            + c.kind.len()
+                            + c.function.name.len()
+                            + c.function.arguments.len()
+                    })
+                    .sum();
                 (text_len + calls_len) as u64
             }
-            Self::ToolResult { tool_call_id, content, .. } => {
-                (tool_call_id.len() + content.len()) as u64
-            }
+            Self::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => (tool_call_id.len() + content.len()) as u64,
         }
     }
 
@@ -244,12 +254,20 @@ impl ContextManager {
         let summarizable = &tool_indices[..keep_from];
         if !summarizable.is_empty()
             && summarizable.iter().all(|&i| {
-                matches!(&self.history[i], HistoryEntry::ToolResult { is_summarized: true, .. })
+                matches!(
+                    &self.history[i],
+                    HistoryEntry::ToolResult {
+                        is_summarized: true,
+                        ..
+                    }
+                )
             })
-            && let Some(drop_idx) = self
-                .history
-                .iter()
-                .position(|e| matches!(e, HistoryEntry::User { .. } | HistoryEntry::Assistant { .. }))
+            && let Some(drop_idx) = self.history.iter().position(|e| {
+                matches!(
+                    e,
+                    HistoryEntry::User { .. } | HistoryEntry::Assistant { .. }
+                )
+            })
         {
             self.history.remove(drop_idx);
             made_progress = true;
@@ -287,13 +305,21 @@ mod tests {
     }
 
     fn assert_user(msg: &ChatMessage, expected: &str) {
-        assert!(matches!(msg.role, Role::User), "expected User role, got {:?}", msg.role);
+        assert!(
+            matches!(msg.role, Role::User),
+            "expected User role, got {:?}",
+            msg.role
+        );
         assert_eq!(content_of(msg), expected);
     }
 
     fn assert_tool_summarized(entry: &HistoryEntry, expected: &str) {
         match entry {
-            HistoryEntry::ToolResult { content, is_summarized, .. } => {
+            HistoryEntry::ToolResult {
+                content,
+                is_summarized,
+                ..
+            } => {
                 assert!(*is_summarized, "expected summarized");
                 assert_eq!(content, expected);
             }
@@ -303,7 +329,11 @@ mod tests {
 
     fn assert_tool_full(entry: &HistoryEntry, content: &str) {
         match entry {
-            HistoryEntry::ToolResult { content: c, is_summarized, .. } => {
+            HistoryEntry::ToolResult {
+                content: c,
+                is_summarized,
+                ..
+            } => {
                 assert!(!*is_summarized, "expected not summarized");
                 assert_eq!(c, content);
             }
@@ -426,8 +456,8 @@ mod tests {
     fn get_trimmed_takes_most_recent_within_budget_in_order() {
         let mut cm = mgr(100);
         cm.push(HistoryEntry::user("aaaa")); // 4 bytes
-        cm.push(HistoryEntry::user("bb"));   // 2 bytes
-        cm.push(HistoryEntry::user("ccc"));  // 3 bytes
+        cm.push(HistoryEntry::user("bb")); // 2 bytes
+        cm.push(HistoryEntry::user("ccc")); // 3 bytes
         // budget 5: bb(2) + ccc(3) = 5, stop before aaaa(4)
         let msgs = cm.get_trimmed(5);
         assert_eq!(msgs.len(), 2);
@@ -439,7 +469,7 @@ mod tests {
     fn get_trimmed_exact_budget_boundary() {
         let mut cm = mgr(100);
         cm.push(HistoryEntry::user("aaa")); // 3 bytes
-        cm.push(HistoryEntry::user("bb"));  // 2 bytes
+        cm.push(HistoryEntry::user("bb")); // 2 bytes
         // budget 5: 3 + 2 = 5, both included
         let msgs = cm.get_trimmed(5);
         assert_eq!(msgs.len(), 2);
@@ -449,7 +479,7 @@ mod tests {
     fn get_trimmed_clamped_to_max_bytes() {
         let mut cm = mgr(3); // window of 3
         cm.push(HistoryEntry::user("aaaa")); // 4 > window
-        cm.push(HistoryEntry::user("bb"));   // 2 <= window
+        cm.push(HistoryEntry::user("bb")); // 2 <= window
         // budget 100 clamped to 3: take bb(2), stop before aaaa(4)
         let msgs = cm.get_trimmed(100);
         assert_eq!(msgs.len(), 1);
@@ -460,7 +490,7 @@ mod tests {
     fn get_trimmed_includes_system_entry() {
         let mut cm = mgr(100);
         cm.push(HistoryEntry::system("be helpful")); // 12 bytes
-        cm.push(HistoryEntry::user("hi"));            // 2 bytes
+        cm.push(HistoryEntry::user("hi")); // 2 bytes
         // budget 5: only hi fits
         let msgs = cm.get_trimmed(5);
         assert_eq!(msgs.len(), 1);
